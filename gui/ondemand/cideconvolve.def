@@ -1,0 +1,64 @@
+Bootstrap: docker
+From: nvidia/cuda:13.2.0-devel-ubuntu22.04
+Stage: cuda-toolkit
+
+Bootstrap: docker
+From: python:3.11.14-slim-bookworm
+Stage: runtime
+
+%labels
+    org.opencontainers.image.title CIDeconvolve full Qt desktop environment
+    org.opencontainers.image.source https://github.com/Cellular-Imaging-Amsterdam-UMC/cideconvolve
+    org.cideconvolve.pytorch.version 2.13.0
+    org.cideconvolve.pytorch.cuda cu132
+    org.cideconvolve.ondemand.environment 1
+
+%files from cuda-toolkit
+    /usr/local/cuda-13.2 /usr/local/cuda-13.2
+
+%files
+    gui/ondemand/requirements.lock /opt/cideconvolve/requirements.lock
+    gui/ondemand/vendor /opt/cideconvolve/gui/ondemand/vendor
+    core/optimized_cuda/build_prebuilt.py /build/core/optimized_cuda/build_prebuilt.py
+    core/optimized_cuda/cuda /build/core/optimized_cuda/cuda
+
+%post
+    set -eu
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential ninja-build ca-certificates fonts-dejavu-core \
+        libgomp1 libgl1 libegl1 libgl1-mesa-dri libglib2.0-0 libdbus-1-3 \
+        libfontconfig1 libfreetype6 libx11-6 libx11-xcb1 libxext6 libxrender1 \
+        libxi6 libsm6 libice6 libxcb1 libxcb-cursor0 libxcb-icccm4 \
+        libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render0 \
+        libxcb-render-util0 libxcb-shape0 libxcb-shm0 libxcb-sync1 \
+        libxcb-xfixes0 libxcb-xinerama0 libxcb-xkb1 libxkbcommon0 libxkbcommon-x11-0
+    rm -rf /var/lib/apt/lists/*
+    cd /opt/cideconvolve
+    python -m pip install --no-cache-dir --require-hashes \
+        --find-links /opt/cideconvolve/gui/ondemand/vendor -r /opt/cideconvolve/requirements.lock
+    python -m pip check
+    export CUDA_HOME=/usr/local/cuda-13.2
+    export PATH="$CUDA_HOME/bin:$PATH"
+    export TORCH_CUDA_ARCH_LIST='8.6;8.9;9.0;10.0;12.0+PTX'
+    export MAX_JOBS=4
+    PYTHONPATH=/build python /build/core/optimized_cuda/build_prebuilt.py --output /opt/cideconvolve/lib
+    rm -rf /opt/cideconvolve/lib/build /build /usr/local/cuda-13.2
+    python -m pip freeze > /opt/cideconvolve/installed-packages.txt
+    mkdir -p /opt/cideconvolve/app
+
+%environment
+    export PYTHONNOUSERSITE=1
+    export PYTHONDONTWRITEBYTECODE=1
+    export PYTHONPATH=/opt/cideconvolve/lib
+    export QT_API=pyqt6
+    export CIDECONVOLVE_PYTORCH_VERSION=2.13.0
+    export CIDECONVOLVE_PYTORCH_CUDA=cu132
+
+%test
+    python -m pip check
+    QT_QPA_PLATFORM=offscreen python -c 'from PyQt6.QtWidgets import QApplication; import torch, _optimized_cuda, Ice, omero, bioio, vispy, OpenGL, leica_browser_qt, zeiss_browser_qt, nikon_browser_qt, evident_browser_qt, omero_browser_qt; app=QApplication([]); print("Full GUI dependencies and compiled CUDA backend OK")'
+
+%runscript
+    echo 'Start the full GUI using bash gui/ondemand/start.sh beside the external source tree.'
+    exit 2

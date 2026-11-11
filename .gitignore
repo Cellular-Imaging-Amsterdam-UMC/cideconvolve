@@ -7,6 +7,7 @@ __pycache__/
 dist/
 build/
 *.whl
+!gui/ondemand/vendor/*.whl
 .pytest_cache/
 
 # Virtual environments
@@ -61,6 +62,7 @@ ci_deconvolve_cli/publish.cmd
 *.o
 *.so
 *.dylib
+core/optimized_cuda/_build/
 
 # standalone
 standalone/

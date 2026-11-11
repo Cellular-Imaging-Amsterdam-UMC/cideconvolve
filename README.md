@@ -85,6 +85,10 @@ The standalone interactive GUI is the primary tool for exploratory deconvolution
 python gui/gui_deconvolve_ci.py
 ```
 
+For the full Qt GUI in an HPC Open OnDemand remote desktop, see
+[gui/ondemand](gui/ondemand/README.md): Apptainer SIF build, GPU/CPU launcher,
+persistent per-user settings, desktop shortcuts and deployment acceptance tests.
+
 The title bar shows the detected PyTorch version and GPU (e.g. `CI Deconvolve — torch 2.13.0 | NVIDIA RTX 4090 CUDA 13.2`).
 
 #### GUI-only command-line flags

@@ -1,0 +1,3 @@
+# The upstream/local source is versioned 0.1.0; requirements_gui.txt asks for
+# an unpublished 0.4.0. The vendored wheel is built from the existing source.
+zeiss-browser-qt==0.1.0

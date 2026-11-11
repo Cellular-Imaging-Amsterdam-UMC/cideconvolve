@@ -137,8 +137,12 @@ log = logging.getLogger(__name__)
 SCRIPT_DIR = Path(__file__).resolve().parent
 ICON_PATH = SCRIPT_DIR / "icon.svg"
 ICON_ICO_PATH = SCRIPT_DIR / "icon.ico"
-LAST_SETTINGS_PATH = SCRIPT_DIR / ".last_settings.json"
-GUI_STATE_PATH = SCRIPT_DIR / ".gui_deconvolve_state.json"
+# Shared read-only deployments select a persistent per-user directory.
+_STATE_DIR = Path(os.environ.get("CIDECONVOLVE_STATE_DIR") or SCRIPT_DIR).expanduser()
+if os.environ.get("CIDECONVOLVE_STATE_DIR"):
+    _STATE_DIR.mkdir(parents=True, exist_ok=True)
+LAST_SETTINGS_PATH = _STATE_DIR / ".last_settings.json"
+GUI_STATE_PATH = _STATE_DIR / ".gui_deconvolve_state.json"
 OMERO_SESSION_REUSE_S = 10 * 60
 MAX_RECENT_ITEMS = 12
 MAX_RUN_HISTORY_ITEMS = 20
@@ -12021,6 +12025,9 @@ def main():
 
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName("CI Deconvolve")
+    if os.environ.get("CIDECONVOLVE_ONDEMAND") == "1":
+        from gui.ondemand.appearance import configure_application
+        configure_application(app)
     app_icon = _load_app_icon()
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
@@ -12028,7 +12035,10 @@ def main():
     _update_pyinstaller_splash("90% - Building main window...")
     window = DeconvolveCIWindow(movie_available=args.movie)
     _update_pyinstaller_splash("100% - Starting CI Deconvolve...")
-    window.show()
+    if os.environ.get("CIDECONVOLVE_MAXIMIZED") == "1":
+        window.showMaximized()
+    else:
+        window.show()
     app.processEvents()
     _close_pyinstaller_splash()
     sys.exit(app.exec())

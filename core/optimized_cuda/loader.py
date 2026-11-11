@@ -100,7 +100,7 @@ def backend_status() -> dict[str, Any]:
 
 
 def _load_prebuilt() -> Any | None:
-    for name in ("core._optimized_cuda", "cideconvolve_optimized_cuda"):
+    for name in ("core._optimized_cuda", "cideconvolve_optimized_cuda", "_optimized_cuda"):
         try:
             return importlib.import_module(name)
         except ModuleNotFoundError as exc:

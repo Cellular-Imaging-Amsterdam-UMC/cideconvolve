@@ -1,0 +1,4 @@
+containers/
+*.tar
+*.tar.gz
+*.sha256
