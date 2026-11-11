@@ -67,9 +67,33 @@ uses its own host driver and standard Apptainer GPU passthrough.
 
 ## Target-cluster acceptance
 
-The user subsequently confirmed that the deployment works. The target node/driver
-and individual server/data checks were not recorded. For further installations
-or changes to the target node/driver:
+### Follow-up: Helios 3D texture failure
+
+On 11 November 2026 the real three-channel `DividingCellcrop.ome.tiff`
+(three 25 × 271 × 303 volumes) reproduced a black 3D view / `GL_INVALID_ENUM`
+on `gpu02` in an H100 NVL MIG desktop. The small original self-test still passed.
+Targeted GL debugging located the error in the 3D texture path. PyOpenGL's
+preferred host `libOpenGL.so` dispatch did not see the same current context as
+Qt/VisPy's container `libGL.so.1`.
+
+With both `libOpenGL.so` and `libOpenGL.so.0` temporarily directed to the
+container's Mesa `libGL.so.1`, the same real-data probe rendered successfully
+on the HPC without GL errors. Redirecting `.so.0` alone was insufficient because
+the unversioned host `.so` is tried first. The launcher now supplies both aliases
+in its private session directory in software mode, keeps container library
+directories ahead of injected host libraries, and retains CUDA driver paths.
+Native graphics mode is unchanged. The SIF checksum above remains valid.
+
+- Eight Linux launcher tests and ShellCheck passed, including dispatch selection,
+  native-mode isolation, extra CUDA driver paths and cleanup of the temporary aliases.
+- The strengthened X11 self-test passed locally with three odd-sized volumes,
+  matching Qt/VisPy and PyOpenGL context versions, and non-black 3D image assertions.
+- All three optimized CUDA solvers and FFT acceptance passed locally with the
+  updated launcher and the existing SIF.
+
+The initial deployment was reported working before the 3D issue above was found.
+Individual server/data checks and the target driver revision were not recorded.
+For further installations or changes to the target node/driver:
 
 1. Run `bash gui/ondemand/start.sh --self-test` and `--gpu-test` inside the intended
    allocated GPU remote desktop. Check both 2D/3D views with representative stacks.

@@ -71,8 +71,14 @@ def main() -> int:
         try:
             window.showMaximized()
             app.processEvents()
-            window._viewer.set_input_data([image], {"size_t": 1, "size_z": 9, "size_c": 1})
-            window._viewer.set_preview_result(0, [result])
+            # Multiple odd-sized volumes exercise the texture upload path used
+            # by real microscopy files, beyond the small solver fixture.
+            volume = np.pad(image, ((1, 1), (0, 3), (0, 5)))
+            preview = np.pad(result, ((1, 1), (0, 3), (0, 5)))
+            channels = [np.roll(volume, offset, axis=1) for offset in (0, 4, 8)]
+            outputs = [np.roll(preview, offset, axis=1) for offset in (0, 4, 8)]
+            window._viewer.set_input_data(channels, {"size_t": 1, "size_z": 11, "size_c": 3})
+            window._viewer.set_preview_result(0, outputs)
             app.processEvents()
             assert not window.grab().isNull(), "GUI render failed"
             assert window.isMaximized()
@@ -80,12 +86,28 @@ def main() -> int:
             if capture:
                 assert window.grab().save(capture + "-2d.png")
             rendering = "2D (offscreen)"
+            opengl = None
             if app.platformName() == "xcb":
                 window._viewer._view_selector.setCurrentText("3D Both")
                 app.processEvents()
                 assert window._viewer._mode_combo.currentText() == "3D"
+                from OpenGL import GL
+                from vispy.gloo import gl
+                window._viewer._input_pane._vispy_canvas.set_current()
+                qt_version = gl.glGetParameter(gl.GL_VERSION)
+                pygl_version = GL.glGetString(GL.GL_VERSION)
+                assert pygl_version, "PyOpenGL cannot see Qt's current context; check host/container GL libraries"
+                assert pygl_version.decode() == qt_version, "Qt/VisPy and PyOpenGL use different GL contexts"
+                opengl = {"version": qt_version, "renderer": gl.glGetParameter(gl.GL_RENDERER)}
                 views = window._viewer.current_view_images()
                 assert all(not image.isNull() for image in views.values()), "3D OpenGL rendering failed"
+                from PyQt6.QtGui import QImage
+                for image in views.values():
+                    rgba = image.convertToFormat(QImage.Format.Format_RGBA8888)
+                    pixels = rgba.bits()
+                    pixels.setsize(rgba.sizeInBytes())
+                    rgb = np.frombuffer(pixels, dtype=np.uint8).reshape(rgba.height(), rgba.width(), 4)[..., :3]
+                    assert rgb.max() > 0, "3D render is entirely black"
                 rendering = "2D and both 3D OpenGL volumes (X11)"
                 if capture:
                     assert window.grab().save(capture + "-3d.png")
@@ -98,6 +120,7 @@ def main() -> int:
         print(json.dumps({"dependencies": list(modules), "solvers": results,
                           "gui": "full window, dual viewer, movie controls, maximized, icon, state",
                           "rendering": rendering,
+                          "opengl": opengl,
                           "io": "LZW OME-TIFF and chunked Zarr round trips"}, indent=2))
     return 0
 

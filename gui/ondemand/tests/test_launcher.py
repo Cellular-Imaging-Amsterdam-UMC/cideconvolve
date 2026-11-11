@@ -37,8 +37,14 @@ class LauncherTests(unittest.TestCase):
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
             "from pathlib import Path\n"
+            "ldpath=next((v.split('=',1)[1] for v in sys.argv if v.startswith('LD_LIBRARY_PATH=')), '')\n"
+            "links={}\n"
+            "if ldpath:\n"
+            " for name in ('libOpenGL.so','libOpenGL.so.0'):\n"
+            "  p=Path(ldpath.split(':')[0])/name\n"
+            "  links[name]=os.readlink(p) if p.is_symlink() else None\n"
             "Path(os.environ['CAPTURE']).write_text(json.dumps({'args':sys.argv[1:],"
-            "'visible':os.environ.get('APPTAINERENV_CUDA_VISIBLE_DEVICES')}))\n"
+            "'visible':os.environ.get('APPTAINERENV_CUDA_VISIBLE_DEVICES'), 'links':links}))\n"
             "sys.exit(int(os.environ.get('CHILD_EXIT', '0')))\n"
         )
         stub.chmod(0o755)
@@ -86,6 +92,35 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 37)
         self.assertIn("QT_QPA_PLATFORM=offscreen", self.captured()["args"])
         self.assertIn("/opt/cideconvolve/app/gui/ondemand/self_test.py", self.captured()["args"])
+
+    def test_software_gl_uses_container_dispatch_with_gpu_still_enabled(self):
+        result = self.run_script(CIDECONVOLVE_GPU="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        capture = self.captured()
+        self.assertIn("--nv", capture["args"])
+        self.assertEqual(capture["links"], {
+            "libOpenGL.so": "/usr/lib/x86_64-linux-gnu/libGL.so.1",
+            "libOpenGL.so.0": "/usr/lib/x86_64-linux-gnu/libGL.so.1",
+        })
+        ldpath = next(value.split("=", 1)[1] for value in capture["args"] if value.startswith("LD_LIBRARY_PATH="))
+        self.assertTrue(ldpath.endswith(":/usr/lib/x86_64-linux-gnu:/.singularity.d/libs"))
+        self.assertFalse(Path(ldpath.split(":")[0]).exists())
+
+    def test_native_gl_does_not_override_dispatch_libraries(self):
+        result = self.run_script(CIDECONVOLVE_GPU="1", CIDECONVOLVE_GL="native")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        capture = self.captured()
+        self.assertIn("--nv", capture["args"])
+        self.assertIn("LIBGL_ALWAYS_SOFTWARE=0", capture["args"])
+        self.assertFalse(any(value.startswith("LD_LIBRARY_PATH=") for value in capture["args"]))
+        self.assertEqual(capture["links"], {})
+
+    def test_software_gl_retains_explicit_extra_cuda_driver_path(self):
+        result = self.run_script(CIDECONVOLVE_GPU="1", APPTAINERENV_LD_LIBRARY_PATH="/usr/lib/wsl/lib")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ldpath = next(value.split("=", 1)[1] for value in self.captured()["args"] if value.startswith("LD_LIBRARY_PATH="))
+        self.assertTrue(ldpath.endswith(":/.singularity.d/libs:/usr/lib/wsl/lib"))
+        self.assertIn("--nv", self.captured()["args"])
 
     def test_rejects_missing_display_image_and_invalid_options(self):
         cases = [(("--unknown",), {}), (("--movie", "extra"), {}), ((), {"DISPLAY": ""}),

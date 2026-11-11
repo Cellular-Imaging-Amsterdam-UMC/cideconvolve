@@ -102,6 +102,14 @@ native OpenGL, test `CIDECONVOLVE_GL=native bash gui/ondemand/start.sh` for fast
 3D rendering. The launcher preserves X11 display cookies, including cookies outside
 home. Do not bypass X11 authentication with `xhost +`.
 
+In software mode the launcher keeps Qt/VisPy and PyOpenGL on the container's
+Mesa dispatch library, including when `--nv` exposes host CUDA libraries.
+This avoids the Helios `GL_INVALID_ENUM` / black 3D view caused by mixing host
+`libOpenGL.so` with container `libGL.so.1`. Both the unversioned and `.so.0`
+names are redirected in a temporary directory; CUDA remains enabled. This is
+a launcher-only fix and works with the existing SIF. The optional
+`OpenGL_accelerate` notice does not require installing another package.
+
 ## Acceptance tests
 
 ```bash

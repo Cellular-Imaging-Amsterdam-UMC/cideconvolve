@@ -72,7 +72,22 @@ if [[ "$gpu" == 0 ]]; then export APPTAINERENV_CUDA_VISIBLE_DEVICES=; fi
 platform=xcb
 if [[ "$mode" != gui && -z "${DISPLAY:-}" ]]; then platform=offscreen; fi
 case "${CIDECONVOLVE_GL:-software}" in
-    software) args+=(--env LIBGL_ALWAYS_SOFTWARE=1);;
+    software)
+        # --nv may inject the host's unversioned libOpenGL.so. PyOpenGL
+        # prefers it over libGL.so.1, while Qt/VisPy use the container's
+        # Mesa libGL. Mixing those dispatch libraries breaks 3D textures.
+        # Targets resolve inside the Debian x86-64 SIF after the state bind.
+        mkdir "$state/opengl"
+        for name in libOpenGL.so libOpenGL.so.0; do
+            ln -s /usr/lib/x86_64-linux-gnu/libGL.so.1 "$state/opengl/$name"
+        done
+        gl_libraries="$state/opengl:/usr/lib/x86_64-linux-gnu:/.singularity.d/libs"
+        if [[ -n "${APPTAINERENV_LD_LIBRARY_PATH:-}" ]]; then
+            gl_libraries+=":$APPTAINERENV_LD_LIBRARY_PATH"
+        fi
+        args+=(--env LIBGL_ALWAYS_SOFTWARE=1
+            --env "LD_LIBRARY_PATH=$gl_libraries")
+        ;;
     native) args+=(--env LIBGL_ALWAYS_SOFTWARE=0);;
     *) echo 'CIDECONVOLVE_GL must be software or native.' >&2; exit 2;;
 esac
