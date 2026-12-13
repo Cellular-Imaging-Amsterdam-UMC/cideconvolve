@@ -418,6 +418,16 @@ def _normalise_ome_unit(value: Any) -> Any:
     return value
 
 
+def _read_time_interval(pixels, meta):
+    if pixels is None:
+        return
+    unit = pixels.get("TimeIncrementUnit", "s")
+    factor = {"s": 1, "ms": .001, "µs": 1e-6, "min": 60, "h": 3600}.get(unit)
+    interval = _positive_float(pixels.get("TimeIncrement"), 0)
+    if factor and interval:
+        meta["time_step_seconds"] = interval * factor
+
+
 def _parse_ome_xml_sidecar(path: Path) -> dict[str, Any]:
     """Extract reader-relevant OME metadata from an OME-Zarr sidecar."""
     ome_xml = path / "OME" / "METADATA.ome.xml"
@@ -447,6 +457,7 @@ def _parse_ome_xml_sidecar(path: Path) -> dict[str, Any]:
         meta["refractive_index"] = float(objset.get("RefractiveIndex"))
     pixels = root.find(".//ome:Image/ome:Pixels", ns)
     if pixels is not None:
+        _read_time_interval(pixels, meta)
         for dim in ("X", "Y", "Z"):
             value = pixels.get(f"PhysicalSize{dim}")
             if value:
@@ -478,6 +489,20 @@ def _parse_ome_xml_sidecar(path: Path) -> dict[str, Any]:
     if channels:
         meta["channels"] = channels
         meta["channel_names"] = names
+        modes = {str(ch.get("acquisition_mode", "")).lower() for ch in channels}
+        if all("confocal" in mode for mode in modes):
+            meta["microscope_type"] = "confocal"
+        elif modes == {"widefield"}:
+            meta["microscope_type"] = "widefield"
+    fields = {m.get("K"):m.text for m in root.findall(".//ome:MapAnnotation/ome:Value/ome:M", ns)}
+    if "SampleRefractiveIndex" in fields:
+        meta["sample_refractive_index"] = _positive_float(fields["SampleRefractiveIndex"], 0) or None
+    airy = (fields.get("PinholeAiryUnits") or "").replace(";", ",").split(",")
+    if len(airy) in (1, len(channels)):
+        for i, channel in enumerate(channels):
+            value = _positive_float(airy[min(i, len(airy)-1)], 0)
+            if value:
+                channel["pinhole_airy_units"] = value
     return meta
 
 
@@ -739,6 +764,8 @@ class BioImageRegionSource:
 
                 with tifffile.TiffFile(str(self.path)) as tif:
                     _merge_uint16_encoding_from_ome_xml(meta, tif.ome_metadata)
+                    if tif.ome_metadata:
+                        _read_time_interval(ET.fromstring(tif.ome_metadata).find(".//{*}Pixels"), meta)
             except Exception:
                 pass
         self.metadata = _apply_basic_metadata_defaults(meta, self.shape)
@@ -900,12 +927,12 @@ class OmeZarrRegionSource:
     """Region source backed by the official ome-zarr-py reader."""
 
     def __init__(self, path: str | Path, *, array_path: str = "0"):
-        from .ome_zarr_io import open_ome_zarr_image_node, zarr_attrs
+        from .ome_zarr_io import open_ome_zarr_image_node, zarr_attrs, expand_image_axes
 
         self.path, self._node = open_ome_zarr_image_node(path)
         self._attrs = zarr_attrs(self.path)
         self._level = int(array_path)
-        self._levels = self._node.data
+        self._levels = [expand_image_axes(level, self._attrs) for level in self._node.data]
         self._array = self._levels[self._level]
         self.source_id = f"ome-zarr:{self.path}:{self._level}"
         self._layout = ZarrRegionSource._infer_layout(tuple(int(v) for v in self._array.shape))
@@ -931,13 +958,29 @@ class OmeZarrRegionSource:
                 break
         if node_meta.get("name"):
             meta["name"] = node_meta.get("name")
+        _merge_channel_metadata(meta, _parse_ome_xml_sidecar(self.path))
+        rendering = raw_attrs.get("omero", {}).get("channels") or []
+        if rendering and not meta.get("channel_names"):
+            meta["channel_names"] = [ch.get("label") or f"Ch{i}" for i, ch in enumerate(rendering)]
+        from .ome_zarr_io import image_axes
+        axes = image_axes(raw_attrs)
         transforms = node_meta.get("coordinateTransformations") or []
         if transforms and isinstance(transforms[0], list):
             for transform in transforms[0]:
                 if transform.get("type") != "scale":
                     continue
                 scale = transform.get("scale", [])
-                if len(scale) == 5:
+                if axes and len(axes) == len(scale):
+                    for axis, value in zip(axes, scale):
+                        if axis in "xyz":
+                            meta["pixel_size_" + axis] = value
+                        elif axis == "t":
+                            spec = raw_attrs.get("ome", raw_attrs)["multiscales"][0]["axes"][axes.index("t")]
+                            unit = spec.get("unit") if isinstance(spec, dict) else None
+                            factor = {"second":1, "millisecond":.001, "microsecond":1e-6, "minute":60, "hour":3600}.get(unit)
+                            if factor:
+                                meta["time_step_seconds"] = float(value) * factor
+                elif len(scale) == 5:
                     meta["pixel_size_z"] = scale[2]
                     meta["pixel_size_y"] = scale[3]
                     meta["pixel_size_x"] = scale[4]
@@ -999,6 +1042,12 @@ class TimepointSubsetRegionSource:
         self.metadata["size_t"] = len(selected)
         self.metadata["default_t"] = 0
         self.metadata["source_timepoints_zero_based"] = list(selected)
+        if "time_step_seconds" in self.metadata and len(selected)>1:
+            strides = set(np.diff(selected))
+            if len(strides)==1:
+                self.metadata["time_step_seconds"] *= int(next(iter(strides)))
+            else:
+                self.metadata.pop("time_step_seconds")
         self.metadata["source_timepoints_one_based"] = [int(t) + 1 for t in selected]
         self.metadata["timepoint_selection"] = {
             "source_indices_zero_based": list(selected),
@@ -1237,6 +1286,7 @@ class ZarrPyramidSink:
         return start, end, min_value, max_value
 
     def _write_metadata_stub(self) -> None:
+        dt = _positive_float(self.metadata.get("time_step_seconds"), 0)
         px_x = _positive_float(self.metadata.get("pixel_size_x"), 1.0)
         px_y = _positive_float(self.metadata.get("pixel_size_y"), px_x)
         px_z = _positive_float(self.metadata.get("pixel_size_z"), 1.0)
@@ -1248,14 +1298,14 @@ class ZarrPyramidSink:
                 "coordinateTransformations": [
                     {
                         "type": "scale",
-                        "scale": [1, 1, px_z, px_y * scale_factor, px_x * scale_factor],
+                        "scale": [dt or 1, 1, px_z, px_y * scale_factor, px_x * scale_factor],
                     }
                 ],
             })
         self._root.attrs["multiscales"] = [{
             "version": "0.4" if self.zarr_format == 2 else "0.5",
             "axes": [
-                {"name": "t", "type": "time"},
+                {"name": "t", "type": "time", **({"unit":"second"} if dt else {})},
                 {"name": "c", "type": "channel"},
                 {"name": "z", "type": "space", "unit": "micrometer"},
                 {"name": "y", "type": "space", "unit": "micrometer"},

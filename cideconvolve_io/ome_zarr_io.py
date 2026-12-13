@@ -11,6 +11,22 @@ from xml.sax.saxutils import escape
 import numpy as np
 
 
+def image_axes(attrs):
+    """Identify omitted singleton dimensions, e.g. TYX versus CYX."""
+    groups = attrs.get("ome", attrs).get("multiscales") or []
+    axes = groups[0].get("axes") if groups else None
+    return "".join(a if isinstance(a, str) else a.get("name", "") for a in axes or []).lower()
+
+
+def expand_image_axes(array, attrs):
+    names = image_axes(attrs)
+    if names in ("", "tczyx", "czyx", "cyx", "yx"):
+        return array
+    if len(names) != array.ndim or names != "".join(a for a in "tczyx" if a in names):
+        raise ValueError(f"Unsupported image axes {names}")
+    return array[tuple(slice(None) if a in names else None for a in "tczyx")]
+
+
 def zarr_attrs(path: Path) -> dict[str, Any]:
     try:
         attrs_path = path / ".zattrs"
@@ -263,11 +279,14 @@ def _ome_channel_color(color: Any) -> int | None:
     return rgba - (1 << 32) if rgba >= (1 << 31) else rgba
 
 
-def _channel_xml_attrs(channel: dict[str, Any], index: int) -> str:
+def _channel_xml_attrs(channel: dict[str, Any], index: int, microscope_type=None) -> str:
     attrs = [
         _xml_attr("ID", channel.get("id") or f"Channel:{index}"),
         _xml_attr("Name", channel.get("name") or channel.get("label") or f"Channel {index + 1}"),
     ]
+    mode = _ome_acquisition_mode(microscope_type) or _ome_acquisition_mode(channel.get("acquisition_mode"))
+    if mode:
+        attrs.append(_xml_attr("AcquisitionMode", mode))
     color = _ome_channel_color(channel.get("color"))
     if color is not None:
         attrs.append(_xml_attr("Color", color))
@@ -286,11 +305,23 @@ def _metadata_xml_annotation(metadata: dict[str, Any], shape_tczyx: tuple[int, .
     payload = _cideconvolve_metadata_payload(metadata, shape_tczyx)
     payload["ome_xml_note"] = "Full CIDeconvolve metadata serialized as JSON because not every key maps to a native OME-XML field."
     text = json.dumps(payload, indent=2, ensure_ascii=False)
+    # Keep these quantities distinct from objective immersion and physical pinhole diameter.
+    fields = []
+    sample = _ome_xml_float(metadata.get("sample_refractive_index"))
+    if sample is not None:
+        fields.append(f'<M K="SampleRefractiveIndex">{sample}</M>')
+    pinholes = [_ome_xml_float(ch.get("pinhole_airy_units")) if isinstance(ch, dict) else None
+                for ch in (metadata.get("channels") or [])[:shape_tczyx[1]]]
+    if len(pinholes) == shape_tczyx[1] and pinholes and None not in pinholes:
+        fields.append('<M K="PinholeAiryUnits">' + ",".join(map(str, pinholes)) + '</M>')
+    optics = ('<MapAnnotation ID="Annotation:Optics:0"><Value>' + "".join(fields)
+              + '</Value></MapAnnotation>') if fields else ""
     return (
         '<StructuredAnnotations>'
         '<CommentAnnotation ID="Annotation:CIDeconvolve:0" Namespace="CIDeconvolve">'
         f"<Value>{escape(text)}</Value>"
         '</CommentAnnotation>'
+        f'{optics}'
         '</StructuredAnnotations>'
     )
 
@@ -323,9 +354,9 @@ def _write_ome_xml_metadata(
         objective_attrs.append(_xml_attr("Immersion", "Air"))
 
     objective_settings_attrs = [_xml_attr("ID", "Objective:0")]
-    sample_ri = _ome_xml_float(metadata.get("sample_refractive_index"))
-    if sample_ri is not None:
-        objective_settings_attrs.append(_xml_attr("RefractiveIndex", sample_ri))
+    immersion_ri = _ome_xml_float(metadata.get("refractive_index"))
+    if immersion_ri is not None:
+        objective_settings_attrs.append(_xml_attr("RefractiveIndex", immersion_ri))
 
     channels = [
         dict(ch) if isinstance(ch, dict) else {}
@@ -333,8 +364,14 @@ def _write_ome_xml_metadata(
     ]
     if len(channels) < c:
         channels.extend({} for _ in range(c - len(channels)))
+    for channel, name in zip(channels, metadata.get("channel_names") or []):
+        if not channel.get("name") and name:
+            channel["name"] = name
+    microscope_type = metadata.get("microscope_type")
+    dt = _ome_xml_float(metadata.get("time_step_seconds"))
+    timing = f' TimeIncrement="{dt}" TimeIncrementUnit="s"' if dt and dt > 0 and t > 1 else ""
     channel_xml = "".join(
-        f"<Channel{_channel_xml_attrs(channels[i], i)}/>"
+        f"<Channel{_channel_xml_attrs(channels[i], i, microscope_type)}/>"
         for i in range(c)
     )
     description = escape(json.dumps(_jsonable(metadata.get("cideconvolve_processing") or {}), ensure_ascii=False))
@@ -351,7 +388,7 @@ def _write_ome_xml_metadata(
         f" PhysicalSizeX=\"{_positive_float(metadata.get('pixel_size_x'), 1.0)}\" PhysicalSizeXUnit=\"µm\""
         f" PhysicalSizeY=\"{_positive_float(metadata.get('pixel_size_y'), _positive_float(metadata.get('pixel_size_x'), 1.0))}\" PhysicalSizeYUnit=\"µm\""
         f" PhysicalSizeZ=\"{_positive_float(metadata.get('pixel_size_z'), 1.0)}\" PhysicalSizeZUnit=\"µm\""
-        f" SizeC=\"{c}\" SizeT=\"{t}\" SizeX=\"{x}\" SizeY=\"{y}\" SizeZ=\"{z}\" Type=\"{_ome_dtype(dtype)}\">"
+        f" SizeC=\"{c}\" SizeT=\"{t}\" SizeX=\"{x}\" SizeY=\"{y}\" SizeZ=\"{z}\" Type=\"{_ome_dtype(dtype)}\"{timing}>"
         f"{channel_xml}</Pixels></Image>{structured_annotations}</OME>"
     )
     (ome_dir / "METADATA.ome.xml").write_text(xml, encoding="utf-8")

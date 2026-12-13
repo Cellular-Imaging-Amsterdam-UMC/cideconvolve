@@ -677,13 +677,13 @@ def load_image(
                 images.extend(data["images"])
             else:
                 try:
-                    from core.ome_zarr_io import open_ome_zarr_image_node, zarr_attrs
+                    from core.ome_zarr_io import open_ome_zarr_image_node, zarr_attrs, expand_image_axes, image_axes
 
                     image_path, node = open_ome_zarr_image_node(path)
-                    arr = node.data[0]
+                    raw_attrs = zarr_attrs(image_path)
+                    arr = expand_image_axes(node.data[0], raw_attrs)
                     shape = tuple(int(v) for v in arr.shape)
                     node_meta = dict(getattr(node, "metadata", {}) or {})
-                    raw_attrs = zarr_attrs(image_path)
                     logger.info("Reading OME-Zarr image group: %s", image_path)
                     if len(shape) == 5:
                         size_t, size_c, size_z, size_y, size_x = shape
@@ -723,7 +723,12 @@ def load_image(
                             if transform.get("type") != "scale":
                                 continue
                             scale = transform.get("scale", [])
-                            if len(scale) == 5:
+                            axes = image_axes(raw_attrs)
+                            if axes and len(axes) == len(scale):
+                                for axis, value in zip(axes, scale):
+                                    if axis in "xyz":
+                                        meta["pixel_size_" + axis] = value
+                            elif len(scale) == 5:
                                 meta["pixel_size_z"] = scale[2]
                                 meta["pixel_size_y"] = scale[3]
                                 meta["pixel_size_x"] = scale[4]

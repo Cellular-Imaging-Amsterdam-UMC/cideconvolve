@@ -2,6 +2,10 @@
 
 Focused command-line CI-RL deconvolution for OME-TIFF and OME-Zarr images.
 
+Version 3.1.2 exports the objective immersion index separately from the sample
+index in OME-Zarr. The OME XML includes the microscope mode and channel-specific
+pinhole values in Airy units, so subsequent workflow steps can read them.
+
 ### Rectangular pixels and output names in 3.1.1
 
 The PSF uses independent physical X and Y sampling, including the excitation
