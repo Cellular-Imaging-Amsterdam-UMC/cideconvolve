@@ -187,7 +187,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--emission-wl", default="520")
     parser.add_argument("--excitation-wl", default="488")
     parser.add_argument("--pinhole-airy", default="1.0")
+    parser.add_argument("--output-stem", help="Base name for a single output, without _decon or extension.")
     parser.add_argument("--pixel-size-xy", type=float, default=0.065, help="Micrometers.")
+    parser.add_argument("--pixel-size-x", type=float, help="X spacing in µm. Takes precedence over --pixel-size-xy.")
+    parser.add_argument("--pixel-size-y", type=float, help="Y spacing in µm. Takes precedence over --pixel-size-xy.")
     parser.add_argument("--pixel-size-z", type=float, default=0.2, help="Micrometers.")
     parser.add_argument(
         "--overrule-metadata",
@@ -218,10 +221,13 @@ def _normalise_convergence(value: str) -> str:
     return "fixed" if value == "none" else value
 
 
-def _output_path(input_path: Path, output_dir: Path, output_format: str) -> Path:
+def _output_path(input_path: Path, output_dir: Path, output_format: str, stem: str | None = None) -> Path:
+    if stem is not None and (not stem.strip() or stem in (".", "..") or any(c in stem for c in "/\\:\0")):
+        raise ValueError("Output stem must be a single filename without directory components")
+    stem = stem or _stem(input_path)
     if output_format == "ome-zarr":
-        return output_dir / f"{_stem(input_path)}_decon.ome.zarr"
-    return output_dir / f"{_stem(input_path)}_decon.ome.tiff"
+        return output_dir / f"{stem}_decon.ome.zarr"
+    return output_dir / f"{stem}_decon.ome.tiff"
 
 
 def _apply_projection(result: dict, projection: str) -> dict:
@@ -282,8 +288,8 @@ def _apply_cli_metadata_to_source(metadata: dict, args: argparse.Namespace, size
     _use("refractive_index", args.refractive_index)
     _use("sample_refractive_index", args.sample_ri)
     _use("microscope_type", args.microscope_type)
-    _use("pixel_size_x", args.pixel_size_xy)
-    _use("pixel_size_y", args.pixel_size_xy)
+    _use("pixel_size_x", args.pixel_size_xy if args.pixel_size_x is None else args.pixel_size_x)
+    _use("pixel_size_y", args.pixel_size_xy if args.pixel_size_y is None else args.pixel_size_y)
     _use("pixel_size_z", args.pixel_size_z)
 
     channels = [dict(ch) if isinstance(ch, dict) else {} for ch in meta.get("channels", [])]
@@ -345,7 +351,7 @@ def _run_streaming_one(input_path: Path, output_dir: Path, args: argparse.Namesp
     if selected != list(range(source.shape[0])):
         source = TimepointSubsetRegionSource(source, selected)
 
-    out_path = _output_path(input_path, output_dir, args.output_format)
+    out_path = _output_path(input_path, output_dir, args.output_format, args.output_stem)
     if out_path.exists():
         if out_path.is_dir():
             shutil.rmtree(out_path)
@@ -560,6 +566,8 @@ def _run_one(input_path: Path, output_dir: Path, args: argparse.Namespace) -> Pa
         pinhole_airy_units=_parse_float_list(args.pinhole_airy),
         overrule_metadata=bool(args.overrule_metadata),
         pixel_size_xy=args.pixel_size_xy,
+        pixel_size_x=args.pixel_size_x,
+        pixel_size_y=args.pixel_size_y,
         pixel_size_z=args.pixel_size_z,
         background=_parse_float_or_auto(args.background),
         offset=_parse_float_or_auto(args.offset),
@@ -580,7 +588,7 @@ def _run_one(input_path: Path, output_dir: Path, args: argparse.Namespace) -> Pa
     result = _apply_projection(result, args.projection)
     _print_metadata_report(result.get("metadata") or {})
 
-    out_path = _output_path(input_path, output_dir, args.output_format)
+    out_path = _output_path(input_path, output_dir, args.output_format, args.output_stem)
     if args.output_format == "ome-zarr":
         return save_result_ome_zarr(result, out_path, pyramid=args.ome_zarr_pyramid, output_dtype=args.output_dtype)
 
@@ -657,6 +665,9 @@ def _write_manifest(output_dir: Path, records: list[dict], args: argparse.Namesp
 def run(argv: Iterable[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    for pitch in (args.pixel_size_xy, args.pixel_size_x, args.pixel_size_y):
+        if pitch is not None and not 0 < pitch < float("inf"):
+            parser.error("X and Y pixel sizes must be finite and positive")
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -676,6 +687,8 @@ def run(argv: Iterable[str] | None = None) -> int:
 
     _require_torch()
     inputs = _discover_inputs(input_path)
+    if args.output_stem is not None and len(inputs) != 1:
+        parser.error("--output-stem requires a single input image")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     print("ci_deconvolve")

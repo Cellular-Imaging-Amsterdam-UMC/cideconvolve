@@ -20,6 +20,17 @@ def test_cli_uses_single_shared_core_source():
 
 from ci_deconvolve import __version__
 from ci_deconvolve.cli import _apply_projection, _write_manifest
+
+
+def test_output_stem_and_compound_extensions(tmp_path):
+    from ci_deconvolve.cli import _output_path
+    import pytest
+
+    image = tmp_path / "Slide 1.ome.tiff"
+    assert _output_path(image, tmp_path, "ome-zarr").name == "Slide 1_decon.ome.zarr"
+    assert _output_path(image, tmp_path, "ome-tiff", "Alias.2").name == "Alias.2_decon.ome.tiff"
+    with pytest.raises(ValueError):
+        _output_path(image, tmp_path, "ome-zarr", "../bad")
 from core.ome_zarr_io import _result_to_tczyx, save_result_ome_zarr
 
 

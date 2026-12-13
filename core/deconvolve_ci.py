@@ -2392,6 +2392,7 @@ def _make_circular_pinhole_kernel(
     wavelength_nm: float,
     na: float,
     pixel_size_xy_nm: float,
+    pixel_size_y_nm: Optional[float] = None,
     device: torch.device,
     dtype: torch.dtype,
 ) -> torch.Tensor:
@@ -2400,11 +2401,18 @@ def _make_circular_pinhole_kernel(
     diameter_px = pinhole_airy_units * airy_diameter_nm / pixel_size_xy_nm
     radius_px = max(diameter_px / 2.0, 0.0)
     half_size = max(1, int(math.ceil(radius_px)))
-    coords = torch.arange(-half_size, half_size + 1, device=device, dtype=dtype)
-    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
-    kernel = ((xx ** 2 + yy ** 2) <= radius_px ** 2).to(dtype)
+    step_y = pixel_size_xy_nm if pixel_size_y_nm is None else pixel_size_y_nm
+    half_y = max(1, math.ceil(pinhole_airy_units * airy_diameter_nm / (2 * step_y)))
+    x = torch.arange(-half_size, half_size + 1, device=device, dtype=dtype)
+    y = torch.arange(-half_y, half_y + 1, device=device, dtype=dtype)
+    yy, xx = torch.meshgrid(y, x, indexing="ij")
+    if step_y == pixel_size_xy_nm:
+        kernel = ((xx ** 2 + yy ** 2) <= radius_px ** 2).to(dtype)
+    else:
+        radius_nm = pinhole_airy_units * airy_diameter_nm / 2
+        kernel = ((xx * pixel_size_xy_nm) ** 2 + (yy * step_y) ** 2 <= radius_nm ** 2).to(dtype)
     if torch.count_nonzero(kernel) == 0:
-        kernel[half_size, half_size] = 1.0
+        kernel[half_y, half_size] = 1.0
     kernel = kernel / kernel.sum()
     return kernel
 
@@ -2429,6 +2437,7 @@ def _convolve_lateral_with_kernel(psf: torch.Tensor, kernel: torch.Tensor) -> to
 def _build_psf_stack(
     *,
     fov: float,
+    fov_y: Optional[float] = None,
     n_xy: int,
     n_z: int,
     wavelength_nm: float,
@@ -2462,8 +2471,16 @@ def _build_psf_stack(
     dtheta = theta_max / (n_pupil - 1)
 
     # PSF spatial coordinates — unique radii
-    x = torch.linspace(-fov / 2.0, fov / 2.0, n_xy, device=device, dtype=dtype)
-    yy, xx = torch.meshgrid(x, x, indexing="ij")
+    if fov_y is None:
+        # Preserve the original square-pixel sampling for existing datasets.
+        x = torch.linspace(-fov / 2.0, fov / 2.0, n_xy, device=device, dtype=dtype)
+        y = x
+    else:
+        # Sample at subpixel centers. The physical field stays fixed as n_xy increases.
+        centers = torch.arange(n_xy, device=device, dtype=dtype) - (n_xy - 1) / 2
+        x = centers * (fov / n_xy)
+        y = centers * (fov_y / n_xy)
+    yy, xx = torch.meshgrid(y, x, indexing="ij")
     rr = torch.sqrt(xx ** 2 + yy ** 2)
     r_unique, rr_inv = torch.unique(rr, return_inverse=True)
     rs = r_unique  # (n_unique,)
@@ -2532,6 +2549,7 @@ def ci_generate_psf(
     n_xy: int,
     n_z: int,
     *,
+    pixel_size_y_nm: Optional[float] = None,
     ri_immersion: float = 1.515,
     ri_sample: float = 1.33,
     ri_coverslip: float = 1.5,
@@ -2557,6 +2575,8 @@ def ci_generate_psf(
         Numerical aperture.
     wavelength_nm : float
         Emission wavelength in nm.
+    pixel_size_y_nm : float, optional
+        Y pitch in nm. When supplied, pixel_size_xy_nm is the X pitch.
     pixel_size_xy_nm, pixel_size_z_nm : float
         Pixel sizes in nm.
     n_xy, n_z : int
@@ -2596,17 +2616,21 @@ def ci_generate_psf(
     dev = _pick_device(device)
     dtype = _pick_dtype(dev)
 
+    dy = pixel_size_xy_nm if pixel_size_y_nm is None else pixel_size_y_nm
+    if not all(math.isfinite(v) and v > 0 for v in (pixel_size_xy_nm, dy)):
+        raise ValueError("Both lateral pixel sizes must be finite and positive")
     use_vectorial = na >= 0.9
     gibson_lanni = (abs(ri_sample - ri_immersion) > 0.001
                     or abs(ri_coverslip - ri_coverslip_design) > 0.001
                     or z_p > 0)
 
-    log.info("ci_generate_psf  NA=%.2f  λ=%gnm  pixel_xy=%gnm  pixel_z=%gnm  "
+    log.info("ci_generate_psf  NA=%.2f  λ=%gnm  pixel_x=%gnm  pixel_y=%gnm  pixel_z=%gnm  "
              "size=%dx%dx%d  vectorial=%s  GL=%s  device=%s",
-             na, wavelength_nm, pixel_size_xy_nm, pixel_size_z_nm,
+             na, wavelength_nm, pixel_size_xy_nm, dy, pixel_size_z_nm,
              n_xy, n_xy, n_z, use_vectorial, gibson_lanni, dev)
 
     common = dict(
+        fov_y=dy * n_xy if dy != pixel_size_xy_nm else None,
         n_z=n_z,
         wavelength_nm=wavelength_nm,
         na=na,
@@ -2651,6 +2675,7 @@ def ci_generate_psf(
                     wavelength_nm=wavelength_nm,
                     na=na,
                     pixel_size_xy_nm=pixel_size_xy_nm,
+                    pixel_size_y_nm=dy,
                     device=dev,
                     dtype=dtype,
                 )

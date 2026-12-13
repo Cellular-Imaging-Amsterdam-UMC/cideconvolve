@@ -586,6 +586,8 @@ def load_image(
     refractive_index: Optional[float] = None,
     microscope_type: Optional[str] = None,
     pixel_size_xy: Optional[float] = None,
+    pixel_size_x: Optional[float] = None,
+    pixel_size_y: Optional[float] = None,
     pixel_size_z: Optional[float] = None,
     emission_wavelengths: Optional[list[float]] = None,
     excitation_wavelengths: Optional[list[float]] = None,
@@ -608,7 +610,9 @@ def load_image(
     microscope_type : str, optional
         Override microscope type: "confocal" or "widefield".
     pixel_size_xy : float, optional
-        Override lateral pixel size in micrometers.
+        Shared lateral spacing in µm for axes without a separate setting.
+    pixel_size_x, pixel_size_y : float, optional
+        Independent lateral spacings in µm. These take precedence over pixel_size_xy.
     pixel_size_z : float, optional
         Override axial pixel size in micrometers.
     emission_wavelengths : list[float], optional
@@ -933,8 +937,8 @@ def load_image(
     _apply_user_scalar("na", na)
     _apply_user_scalar("refractive_index", refractive_index)
     _apply_user_scalar("microscope_type", microscope_type)
-    _apply_user_scalar("pixel_size_x", pixel_size_xy)
-    _apply_user_scalar("pixel_size_y", pixel_size_xy)
+    _apply_user_scalar("pixel_size_x", pixel_size_xy if pixel_size_x is None else pixel_size_x)
+    _apply_user_scalar("pixel_size_y", pixel_size_xy if pixel_size_y is None else pixel_size_y)
     _apply_user_scalar("pixel_size_z", pixel_size_z)
     def _channel_param(values, index: int):
         if not values:
@@ -1150,6 +1154,11 @@ def generate_psf(
     ri = metadata["refractive_index"]
     sample_ri = metadata.get("sample_refractive_index", 1.33)
     pix_xy_um = metadata["pixel_size_x"]
+    pix_y_um = metadata.get("pixel_size_y")
+    if pix_y_um is None:
+        pix_y_um = pix_xy_um
+    if not all(np.isfinite(v) and v > 0 for v in (pix_xy_um, pix_y_um)):
+        raise ValueError("Both lateral pixel sizes must be finite and positive")
     pix_z_um = metadata.get("pixel_size_z", 0.3)
     n_z = metadata.get("size_z", 1)
     microscope_type = metadata.get("microscope_type", "widefield")
@@ -1164,13 +1173,15 @@ def generate_psf(
 
     # Convert units to nm
     pix_xy_nm = pix_xy_um * 1000.0
+    pix_y_nm = pix_y_um * 1000.0
+    finest_nm = min(pix_xy_nm, pix_y_nm)
     pix_z_nm = pix_z_um * 1000.0
 
     # Auto-calculate PSF lateral size if not specified
     # Airy disk radius ~ 0.61 * lambda / NA (in nm), then convert to pixels
     if psf_size_xy is None:
         airy_radius_nm = 0.61 * wavelength_nm / na
-        airy_radius_px = airy_radius_nm / pix_xy_nm
+        airy_radius_px = airy_radius_nm / finest_nm
         psf_size_xy = int(max(64, 2 * int(4 * airy_radius_px) + 1))
         # Ensure odd for centering
         if psf_size_xy % 2 == 0:
@@ -1187,7 +1198,7 @@ def generate_psf(
     if use_2d_wf_auto:
         n_defocus = 65
         pix_z_nm = _estimate_two_d_wf_psf_z_nm(
-            wavelength_nm, na, sample_ri, pix_xy_nm,
+            wavelength_nm, na, sample_ri, finest_nm,
         )
     else:
         n_defocus = max(2 * n_z - 1, 1) if is_3d else 1
@@ -1196,6 +1207,7 @@ def generate_psf(
         na=na,
         wavelength_nm=wavelength_nm,
         pixel_size_xy_nm=pix_xy_nm,
+        pixel_size_y_nm=pix_y_nm,
         pixel_size_z_nm=pix_z_nm,
         n_xy=psf_size_xy,
         n_z=n_defocus,
@@ -1450,6 +1462,8 @@ def deconvolve_image(
     refractive_index: Optional[float] = None,
     microscope_type: Optional[str] = None,
     pixel_size_xy: Optional[float] = None,
+    pixel_size_x: Optional[float] = None,
+    pixel_size_y: Optional[float] = None,
     pixel_size_z: Optional[float] = None,
     emission_wavelengths: Optional[list[float]] = None,
     excitation_wavelengths: Optional[list[float]] = None,
@@ -1522,6 +1536,8 @@ def deconvolve_image(
         refractive_index=refractive_index,
         microscope_type=microscope_type,
         pixel_size_xy=pixel_size_xy,
+        pixel_size_x=pixel_size_x,
+        pixel_size_y=pixel_size_y,
         pixel_size_z=pixel_size_z,
         emission_wavelengths=emission_wavelengths,
         excitation_wavelengths=excitation_wavelengths,

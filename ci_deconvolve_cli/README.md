@@ -2,6 +2,18 @@
 
 Focused command-line CI-RL deconvolution for OME-TIFF and OME-Zarr images.
 
+### Rectangular pixels and output names in 3.1.1
+
+The PSF uses independent physical X and Y sampling, including the excitation
+PSF and circular confocal pinhole. Supply `--pixel-size-x 0.08 --pixel-size-y 0.14`
+in micrometers. File metadata takes priority unless `--overrule-metadata`
+is set. The shared `--pixel-size-xy` value remains the fallback for axes
+without an explicit setting. The existing square-pixel PSF is preserved.
+
+For a single image, `--output-stem "Field 1"` writes
+`Field 1_decon.ome.zarr` or `Field 1_decon.ome.tiff`. Omit this option to
+derive the stem from the input path. Output directories are set with `--output`.
+
 This package installs the `ci_deconvolve` command. On Windows, `pip` also
 creates a `ci_deconvolve.exe` console launcher in the active environment.
 
