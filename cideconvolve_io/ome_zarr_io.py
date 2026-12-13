@@ -485,6 +485,24 @@ def _downsample_xy_mean(data: np.ndarray) -> np.ndarray:
     ).mean(axis=(4, 6), dtype=np.float32)
 
 
+def compact_chunks(shape, dtype):
+    """Bound uncompressed chunks to 64 MiB while keeping a field together when possible."""
+    c, z, y, x = shape[-4:]
+    side = 2048 if max(y,x) <= 2048 else 1024
+    h, w = min(side,y), min(side,x)
+    planes = max(1, (64 * 1024**2) // (h * w * np.dtype(dtype).itemsize))
+    channels = min(c, planes)
+    chunks = (channels, min(z, planes // channels), h, w)
+    return (1, *chunks) if len(shape) == 5 else chunks
+
+
+def compact_levels(shape):
+    side = max(shape[-2:])
+    if side <= 2048:
+        return 1
+    return 1 + (int(side - 1).bit_length() - 10)
+
+
 def _pyramid_levels(data: np.ndarray, mode: str) -> list[np.ndarray]:
     mode = str(mode or "auto").lower()
     if mode in {"off", "none", "false", "0"}:
@@ -495,9 +513,10 @@ def _pyramid_levels(data: np.ndarray, mode: str) -> list[np.ndarray]:
     levels = [data]
     current = data
     should_continue = lambda arr: arr.shape[3] >= 512 and arr.shape[4] >= 512
-    if mode == "auto" and max(data.shape[3], data.shape[4]) < 2048:
-        return levels
-    while len(levels) < 5 and should_continue(current):
+    if mode == "auto":
+        wanted = compact_levels(data.shape)
+        should_continue = lambda arr: len(levels) < wanted and min(arr.shape[-2:]) >= 2
+    while len(levels) < (16 if mode == "auto" else 5) and should_continue(current):
         current = _downsample_xy_mean(current)
         if current.shape[3] < 1 or current.shape[4] < 1:
             break
@@ -635,28 +654,16 @@ def save_result_ome_zarr(
     datasets = []
     for level, level_data in enumerate(levels):
         path = str(level)
-        if include_time:
-            chunks = (
-                1,
-                1,
-                min(level_data.shape[2], 16),
-                min(level_data.shape[3], 512),
-                min(level_data.shape[4], 512),
-            )
-        else:
-            chunks = (
-                1,
-                min(level_data.shape[1], 16),
-                min(level_data.shape[2], 512),
-                min(level_data.shape[3], 512),
-            )
+        chunks = compact_chunks(level_data.shape,level_data.dtype)
+        from numcodecs import Blosc
         create_kwargs = {
             "shape": level_data.shape,
             "chunks": chunks,
             "dtype": level_data.dtype,
+            "compressor": Blosc(cname="lz4", clevel=3, shuffle=Blosc.SHUFFLE),
         }
         try:
-            array = root.create_dataset(path, dimension_separator="/", **create_kwargs)
+            array = root.create_dataset(path, dimension_separator=".", **create_kwargs)
         except TypeError:
             array = root.create_dataset(path, **create_kwargs)
         array[:] = level_data

@@ -1074,7 +1074,8 @@ def open_region_source(
 ) -> ImageRegionSource:
     """Open a source with region reads, preferring native Zarr access."""
     path = Path(path)
-    if path.is_dir() and path.suffix.lower() == ".zarr":
+    from .ome_zarr_io import is_ome_zarr_image_group
+    if path.is_dir() and (path.suffix.lower() == ".zarr" or is_ome_zarr_image_group(path)):
         if hcs_field is not None:
             return ZarrRegionSource(path, hcs_field=hcs_field)
         try:

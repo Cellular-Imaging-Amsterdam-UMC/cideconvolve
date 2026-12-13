@@ -31,6 +31,19 @@ def test_output_stem_and_compound_extensions(tmp_path):
     assert _output_path(image, tmp_path, "ome-tiff", "Alias.2").name == "Alias.2_decon.ome.tiff"
     with pytest.raises(ValueError):
         _output_path(image, tmp_path, "ome-zarr", "../bad")
+
+
+def test_field_storage_bounds_and_named_hcs_path(tmp_path):
+    from ci_deconvolve.cli import _discover_inputs
+    from cideconvolve_io.ome_zarr_io import compact_levels, compact_chunks
+    field = tmp_path / "plate.ome.zarr" / "A" / "1" / "0"
+    field.mkdir(parents=True)
+    (field / ".zattrs").write_text('{"multiscales":[{"version":"0.4"}]}')
+    assert _discover_inputs(field) == [field]
+    assert compact_levels((2008, 2008)) == 1
+    assert compact_levels((3072, 4096)) == 3
+    assert compact_chunks((2, 4, 1, 2008, 2008), "float32") == (1, 4, 1, 2008, 2008)
+    assert np.prod(compact_chunks((3, 5, 23, 2008, 2008), "float32")) * 4 <= 64 * 1024**2
 from core.ome_zarr_io import _result_to_tczyx, save_result_ome_zarr
 
 

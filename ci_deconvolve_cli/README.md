@@ -2,6 +2,13 @@
 
 Focused command-line CI-RL deconvolution for OME-TIFF and OME-Zarr images.
 
+Version 3.1.3 accepts one HCS field group as input, e.g. a path ending in
+`plate.ome.zarr/A/1/0`. Use a unique output stem for every field. The caller
+selects the field. A plate root is not one image. HCS fields, time series
+and large OME-Zarr images use region reads. Automatic output uses one
+resolution up to 2048 pixels per axis. The streaming writer keeps independent
+work tiles until the workflow finalizes the completed field.
+
 Version 3.1.2 exports the objective immersion index separately from the sample
 index in OME-Zarr. The OME XML includes the microscope mode and channel-specific
 pinhole values in Airy units, so subsequent workflow steps can read them.

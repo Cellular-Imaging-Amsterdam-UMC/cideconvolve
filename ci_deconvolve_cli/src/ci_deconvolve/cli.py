@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import shutil
 import signal
 import sys
@@ -37,7 +38,12 @@ def _is_ome_tiff(path: Path) -> bool:
 
 def _is_ome_zarr(path: Path) -> bool:
     name = path.name.lower()
-    return path.is_dir() and any(name.endswith(suffix) for suffix in ZARR_SUFFIXES)
+    if not path.is_dir():
+        return False
+    if any(name.endswith(suffix) for suffix in ZARR_SUFFIXES):
+        return True
+    from cideconvolve_io.ome_zarr_io import is_ome_zarr_image_group
+    return is_ome_zarr_image_group(path)
 
 
 def _discover_inputs(path: Path) -> list[Path]:
@@ -367,9 +373,14 @@ def _run_streaming_one(input_path: Path, output_dir: Path, args: argparse.Namesp
         sink_metadata["projection"] = {"axis": "z", "method": "max"}
 
     if args.output_format == "ome-zarr":
+        from cideconvolve_io.ome_zarr_io import compact_levels
+        # Keep independent staging tiles during streaming. Adjacent writes may
+        # belong to different workers. CI Workflow packs them only after close.
+        levels = {"off": 1, "auto": compact_levels(sink_shape), "on": None}[args.ome_zarr_pyramid]
         base_sink = ZarrPyramidSink(
             out_path,
             shape=sink_shape,
+            levels=levels,
             metadata=sink_metadata,
             resume=False,
             output_dtype=args.output_dtype,
@@ -536,6 +547,10 @@ def _run_one(input_path: Path, output_dir: Path, args: argparse.Namespace) -> Pa
             raise ValueError("HCS plate OME-Zarr input cannot be written as one OME-TIFF output.")
         raise ValueError("HCS plate OME-Zarr output is not supported by the focused CLI yet.")
 
+    # A numbered HCS field is a complete image group, not a TIFF or a plate root.
+    # Keep it lazy even if the acquisition has a single time point.
+    if input_path.is_dir() and not input_path.name.lower().endswith(".zarr"):
+        return _run_streaming_one(input_path, output_dir, args)
     try:
         probe = open_region_source(input_path)
         selected_t = normalise_timepoint_indices(
@@ -545,12 +560,15 @@ def _run_one(input_path: Path, output_dir: Path, args: argparse.Namespace) -> Pa
             step=max(int(args.t_step), 1),
             one_based=True,
         )
-        if probe.shape[0] > 1 or selected_t != [0]:
-            return _run_streaming_one(input_path, output_dir, args)
     except Exception as exc:
         if int(args.t_start) != 1 or int(args.t_stop) > 0 or int(args.t_step) != 1:
             raise
         LOGGER.info("Streaming probe unavailable; using eager path: %s", exc)
+    else:
+        if probe.shape[0] > 1 or selected_t != [0] or (
+            input_path.is_dir() and math.prod(probe.shape) > 16_777_216
+        ):
+            return _run_streaming_one(input_path, output_dir, args)
 
     device = None if args.device == "auto" else args.device
     result = deconvolve_image(
