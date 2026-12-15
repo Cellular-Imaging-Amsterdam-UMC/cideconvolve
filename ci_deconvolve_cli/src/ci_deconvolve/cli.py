@@ -443,13 +443,17 @@ def _run_streaming_one(input_path: Path, output_dir: Path, args: argparse.Namesp
             two_d_wf_bg_scale=max(0.1, float(args.two_d_wf_bg_scale)),
         )
 
-    tile_xy = suggest_streaming_tile_size(source.shape, method="ci_rl", device=None if args.device == "auto" else args.device)
+    tile_xy = suggest_streaming_tile_size(
+        source.shape, method="ci_rl", device=None if args.device == "auto" else args.device,
+        max_tile_xy=2048,
+    )
     summary = deconvolve_streaming(
         source,
         sink,
         psf_for_channel=_psf_for_channel,
         deconvolve_tile=_deconvolve_tile,
         tile_yx=(tile_xy, tile_xy),
+        max_input_xy=2048,
         resume=False,
         build_pyramids=True,
     )
@@ -563,10 +567,16 @@ def _run_one(input_path: Path, output_dir: Path, args: argparse.Namespace) -> Pa
     except Exception as exc:
         if int(args.t_start) != 1 or int(args.t_stop) > 0 or int(args.t_step) != 1:
             raise
+        if input_path.suffix.lower() in {".tif", ".tiff"}:
+            import tifffile
+            with tifffile.TiffFile(input_path) as tif:
+                series = tif.series[0]
+                if max(series.shape) > 2048 or math.prod(series.shape) > 16_777_216:
+                    raise RuntimeError("Large TIFF could not be opened for region reads. Check the TIFF metadata.") from exc
         LOGGER.info("Streaming probe unavailable; using eager path: %s", exc)
     else:
         if probe.shape[0] > 1 or selected_t != [0] or (
-            input_path.is_dir() and math.prod(probe.shape) > 16_777_216
+            math.prod(probe.shape) > 16_777_216 or max(probe.shape[-2:]) > 2048
         ):
             return _run_streaming_one(input_path, output_dir, args)
 

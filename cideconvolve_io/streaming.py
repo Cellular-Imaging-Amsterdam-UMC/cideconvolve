@@ -721,6 +721,7 @@ class BioImageRegionSource:
     def __init__(self, path: str | Path, *, scene: str | int | None = None):
         from bioio import BioImage
 
+        self._native_axes = None
         self.path = Path(path)
         self._img = BioImage(str(path))
         if scene is not None:
@@ -763,6 +764,18 @@ class BioImageRegionSource:
                 import tifffile
 
                 with tifffile.TiffFile(str(self.path)) as tif:
+                    # BioIO may expose a single Dask chunk per plane even for tiled TIFF.
+                    # Only use level 0 if its axis order unambiguously maps to this scene.
+                    if scene in (None, 0) and len(tif.series) == 1:
+                        series = tif.series[0]
+                        axes = series.axes
+                        if "C" not in axes:
+                            axes = axes.replace("S", "C")
+                        if (axes.endswith("YX") and set(axes) <= set("TCZYX")
+                                and len(set(axes)) == len(axes)
+                                and tuple(dict(zip(axes, series.shape)).get(k, 1) for k in "TCZYX") == self.shape
+                                and (series.pages[0].is_tiled or series.pages[0].rowsperstrip < series.shape[-2])):
+                            self._native_axes = axes
                     _merge_uint16_encoding_from_ome_xml(meta, tif.ome_metadata)
                     if tif.ome_metadata:
                         _read_time_interval(ET.fromstring(tif.ome_metadata).find(".//{*}Pixels"), meta)
@@ -771,6 +784,23 @@ class BioImageRegionSource:
         self.metadata = _apply_basic_metadata_defaults(meta, self.shape)
 
     def read_region(self, *, t: int, c: int, z: slice, y: slice, x: slice) -> np.ndarray:
+        if self._native_axes is not None:
+            import tifffile
+            import zarr
+
+            selectors = dict(T=int(t), C=int(c), Z=z, Y=y, X=x)
+            key = tuple(selectors[k] for k in self._native_axes)
+            try:
+                with tifffile.TiffFile(self.path) as tif, tif.series[0].aszarr(level=0) as store:
+                    arr = zarr.open_array(store, mode="r")
+                    pixels = np.asarray(arr[key], dtype=np.float32)
+                if "Z" not in self._native_axes:
+                    pixels = pixels[np.newaxis, :, :][z]
+                return _decode_scaled_uint16_if_needed(pixels, self.metadata)
+            except (ImportError, AttributeError, TypeError) as error:
+                if max(self.shape[-2:]) > 2048:
+                    raise RuntimeError("Large TIFF region access requires compatible tifffile and zarr versions.") from error
+                self._native_axes = None
         selector: dict[str, Any] = {"T": int(t), "C": int(c)}
         if hasattr(self._img, "get_image_dask_data"):
             arr = self._img.get_image_dask_data("ZYX", **selector)
@@ -1303,7 +1333,7 @@ class ZarrPyramidSink:
                     }
                 ],
             })
-        self._root.attrs["multiscales"] = [{
+        multiscales = [{
             "version": "0.4" if self.zarr_format == 2 else "0.5",
             "axes": [
                 {"name": "t", "type": "time", **({"unit":"second"} if dt else {})},
@@ -1382,11 +1412,19 @@ class ZarrPyramidSink:
                 omero["id"] = int(image_id)
         except (TypeError, ValueError):
             pass
-        self._root.attrs["omero"] = omero
         payload = _cideconvolve_metadata_payload(self.metadata, self.shape)
         payload["streaming"] = True
-        self._root.attrs["_creator"] = payload
-        self._root.attrs["cideconvolve"] = payload
+        # Submit all metadata in one update. Windows can briefly lock a just-replaced .zattrs.
+        import time
+        attrs = {"multiscales": multiscales, "omero": omero, "_creator": payload, "cideconvolve": payload}
+        for attempt in range(5):
+            try:
+                self._root.attrs.update(attrs)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt+1))
         if self.path is not None:
             from .ome_zarr_io import _write_ome_xml_metadata
 
@@ -1920,8 +1958,6 @@ def suggest_streaming_tile_size(
     """
     _, _, size_z, size_y, size_x = (int(v) for v in shape_tczyx)
     max_image_xy = max(size_y, size_x, 1)
-    if size_z <= 1:
-        return min(max_image_xy, max_tile_xy)
 
     budget = int(memory_budget_bytes) if memory_budget_bytes is not None else streaming_memory_budget_bytes(device=device)
     method_key = str(method or "ci_rl").strip().lower()
@@ -1960,6 +1996,7 @@ def deconvolve_streaming(
     tile_yx: tuple[int, int] = (1024, 1024),
     halo_yx: Optional[tuple[int, int]] = None,
     progress: Optional[Callable[[dict[str, Any]], None]] = None,
+    max_input_xy: int | None = None,
     resume: bool = True,
     build_pyramids: bool = True,
 ) -> dict[str, Any]:
@@ -1987,6 +2024,53 @@ def deconvolve_streaming(
         halo = max(max_psf_yx // 2, 16)
         halo_yx = (halo, halo)
 
+    if max_input_xy is not None:
+        # A complete axis that fits needs no padding. Internal boundaries need both margins.
+        def core_limit(length, requested, halo):
+            if length <= min(requested, max_input_xy):
+                return length
+            available = max_input_xy - 2 * halo
+            if available < 32:
+                raise ValueError("The PSF halo leaves too little room for a deconvolution tile.")
+            return min(requested, available)
+        tile_yx = (core_limit(size_y, tile_yx[0], halo_yx[0]), core_limit(size_x, tile_yx[1], halo_yx[1]))
+
+    retries = 0
+
+    def solve(tile, t, c, psf):
+        nonlocal retries
+        try:
+            tile_data = source.read_region(t=t, c=c, z=z_slice, y=tile.y_ext, x=tile.x_ext)
+            result = _as_zyx_result(deconvolve_tile(_as_solver_input(tile_data), psf, c))
+        except (MemoryError, RuntimeError) as exc:
+            memory = isinstance(exc, MemoryError) or any(
+                word in str(exc).lower() for word in ("out of memory", "cannot allocate memory", "can't allocate memory", "std::bad_alloc")
+            )
+            if max_input_xy is None or not memory:
+                raise
+            if max(tile.y_core.stop - tile.y_core.start, tile.x_core.stop - tile.x_core.start) <= 256:
+                raise
+        else:
+            y0, x0 = tile.y_core.start - tile.y_ext.start, tile.x_core.start - tile.x_ext.start
+            core = result[:, y0:y0 + _slice_len(tile.y_core, size_y), x0:x0 + _slice_len(tile.x_core, size_x)]
+            sink.write_tile(t=t, c=c, z=z_slice, y=tile.y_core, x=tile.x_core, data=core)
+            return
+        # Release the failed computation and traceback before retrying. Never re-run a completed core.
+        tile_data = None
+        _release_torch_cuda_cache()
+        retries += 1
+        def halves(s):
+            if s.stop - s.start <= 256:
+                return [s]
+            mid = (s.start + s.stop) // 2
+            return [slice(s.start, mid), slice(mid, s.stop)]
+        for ys in halves(tile.y_core):
+            for xs in halves(tile.x_core):
+                sub = TileRegion(tile.tile_index, ys, xs,
+                    slice(max(0, ys.start - halo_yx[0]), min(size_y, ys.stop + halo_yx[0])),
+                    slice(max(0, xs.start - halo_yx[1]), min(size_x, xs.stop + halo_yx[1])))
+                solve(sub, t, c, psf)
+
     regions = compute_tile_regions((size_z, size_y, size_x), tile_yx, halo_yx)
     total_tiles = len(selected_t) * len(selected_c) * len(regions)
     done = 0
@@ -2011,27 +2095,7 @@ def deconvolve_streaming(
                         "tile_count": len(regions),
                         "core": (tile.y_core.start, tile.y_core.stop, tile.x_core.start, tile.x_core.stop),
                     })
-                tile_data = source.read_region(
-                    t=int(t),
-                    c=int(c),
-                    z=z_slice,
-                    y=tile.y_ext,
-                    x=tile.x_ext,
-                )
-                result = _as_zyx_result(deconvolve_tile(_as_solver_input(tile_data), psf, int(c)))
-                crop_y0 = tile.y_core.start - tile.y_ext.start
-                crop_y1 = crop_y0 + _slice_len(tile.y_core, size_y)
-                crop_x0 = tile.x_core.start - tile.x_ext.start
-                crop_x1 = crop_x0 + _slice_len(tile.x_core, size_x)
-                core = result[:, crop_y0:crop_y1, crop_x0:crop_x1]
-                sink.write_tile(
-                    t=int(t),
-                    c=int(c),
-                    z=z_slice,
-                    y=tile.y_core,
-                    x=tile.x_core,
-                    data=core,
-                )
+                solve(tile, int(t), int(c), psf)
                 sink.mark_tile_complete(key)
                 done += 1
                 if progress is not None:
@@ -2044,7 +2108,6 @@ def deconvolve_streaming(
                         "tile_index": tile.tile_index,
                         "tile_count": len(regions),
                     })
-                del tile_data, result, core
                 _release_torch_cuda_cache()
 
     if build_pyramids:
@@ -2059,6 +2122,7 @@ def deconvolve_streaming(
         "tiles_completed": done,
         "tile_regions": len(regions),
         "tile_yx": [int(tile_yx[0]), int(tile_yx[1])],
+        "memory_retries": retries,
         "shape": shape,
     }
 

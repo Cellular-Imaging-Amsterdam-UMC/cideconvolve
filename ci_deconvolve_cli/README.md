@@ -2,6 +2,8 @@
 
 Focused command-line CI-RL deconvolution for OME-TIFF and OME-Zarr images.
 
+Version 3.1.4 streams single-timepoint TIFF and Zarr images when an XY side exceeds 2048 pixels or the source exceeds 16,777,216 samples. Supported single-series tiled and striped TIFFs read level-zero segments directly, with BioIO providing the channel and microscope metadata. The CLI limits each XY input to 2048 including the PSF halo, estimates a smaller core for deep volumes or limited memory, and splits a failed core on allocation errors. The run provenance records the initial core shape and retry count. A single compressed strip may still require decoding a full plane. The Z dimension is processed as a stack.
+
 Version 3.1.3 accepts one HCS field group as input, e.g. a path ending in
 `plate.ome.zarr/A/1/0`. Use a unique output stem for every field. The caller
 selects the field. A plate root is not one image. HCS fields, time series
